@@ -86,7 +86,7 @@ Friend Circle fetches the ignore export with GET and sends the Bearer token if c
 
 ## GitHub Actions
 
-The [workflow](.github/workflows/friend_circle.yml) runs daily at 01:00 UTC (09:00 Asia/Shanghai), on manual dispatch, and on pushes to `master` that include a change outside Markdown. It runs tests before crawling and reads the remote sync variables from repository secrets.
+The [workflow](.github/workflows/friend_circle.yml) runs daily at 01:00 UTC (09:00 Asia/Shanghai), on manual dispatch, and on pushes to `main` that include a change outside Markdown. It runs tests before crawling and reads the remote sync variables from repository secrets.
 
 ## Development
 
