@@ -1,8 +1,6 @@
 name: Friend Circle
 
 on:
-  schedule:
-    - cron: "0 1 * * *"
   workflow_dispatch:
   push:
     branches:
@@ -37,4 +35,5 @@ jobs:
         run: go test ./...
 
       - name: Crawl and sync feeds
+        if: github.event_name == 'workflow_dispatch'
         run: go run .
