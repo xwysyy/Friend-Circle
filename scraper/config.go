@@ -1,225 +1,227 @@
 package scraper
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
-// LoadConfig reads and parses the YAML configuration file.
+// LoadConfig reads the crawl settings and compiles the configured rewrite rules.
 func LoadConfig(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("读取配置文件失败: %w", err)
+		return nil, fmt.Errorf("open config: %w", err)
 	}
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("解析 YAML 配置失败: %w", err)
+	defer file.Close()
+
+	input := struct {
+		Config `yaml:",inline"`
+		Since  string `yaml:"since"`
+	}{
+		Config: Config{
+			SourcesDir:   "config",
+			ArticleCount: 20,
+			MaxWorkers:   12,
+		},
 	}
-	// defaults
-	if cfg.SpiderSettings.ArticleCount <= 0 {
-		cfg.SpiderSettings.ArticleCount = 5
+	decoder := yaml.NewDecoder(file)
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&input); err != nil && err != io.EOF {
+		return nil, fmt.Errorf("decode config %q: %w", path, err)
 	}
-	if cfg.SpiderSettings.MaxWorkers <= 0 {
-		cfg.SpiderSettings.MaxWorkers = 10
+
+	cfg := &input.Config
+	cfg.SourcesDir = strings.TrimSpace(cfg.SourcesDir)
+	if cfg.SourcesDir == "" {
+		return nil, fmt.Errorf("sources_dir must not be empty")
 	}
-	if since := strings.TrimSpace(cfg.SpiderSettings.Since); since != "" {
-		t, err := time.ParseInLocation("2006-01-02", since, shanghai)
+	if cfg.ArticleCount < 1 || cfg.MaxWorkers < 1 {
+		return nil, fmt.Errorf("article_count and max_workers must be positive")
+	}
+	cfg.IgnoreURL = strings.TrimSpace(cfg.IgnoreURL)
+	if since := strings.TrimSpace(input.Since); since != "" {
+		cfg.SinceTime, err = time.ParseInLocation("2006-01-02", since, shanghai)
 		if err != nil {
-			return nil, fmt.Errorf("解析 since 失败（格式应为 YYYY-MM-DD）: %w", err)
+			return nil, fmt.Errorf("parse since (expected YYYY-MM-DD): %w", err)
 		}
-		cfg.SpiderSettings.SinceTime = t
 	}
-	return &cfg, nil
+
+	for groupIndex := range cfg.LinkRewrites {
+		group := &cfg.LinkRewrites[groupIndex]
+		if group.Match.Name == "" && group.Match.Host == "" {
+			return nil, fmt.Errorf("link_rewrites[%d].match requires name or host", groupIndex)
+		}
+		for ruleIndex := range group.Rules {
+			rule := &group.Rules[ruleIndex]
+			rule.Type = strings.ToLower(rule.Type)
+			switch rule.Type {
+			case "prefix":
+				if rule.From == "" || rule.To == "" {
+					return nil, fmt.Errorf("link_rewrites[%d].rules[%d] requires from and to", groupIndex, ruleIndex)
+				}
+			case "regex":
+				if rule.Pattern == "" {
+					return nil, fmt.Errorf("link_rewrites[%d].rules[%d] requires a pattern", groupIndex, ruleIndex)
+				}
+				rule.compiled, err = regexp.Compile(rule.Pattern)
+				if err != nil {
+					return nil, fmt.Errorf("compile link_rewrites[%d].rules[%d] regex: %w", groupIndex, ruleIndex, err)
+				}
+				if rule.Count <= 0 {
+					rule.Count = 1
+				}
+			default:
+				return nil, fmt.Errorf("link_rewrites[%d].rules[%d] has unknown type %q", groupIndex, ruleIndex, rule.Type)
+			}
+		}
+	}
+
+	return cfg, nil
 }
 
-// JSONSource represents a single JSON data source with its category name.
+// JSONSource associates a friend list with its filename-derived category.
 type JSONSource struct {
 	Path     string
 	Category string
 }
 
-// DiscoverJSONSources discovers all .json files in the directory of jsonURL,
-// or returns a single source if jsonURL is a remote URL or a single file.
-func DiscoverJSONSources(jsonURL string) []JSONSource {
+// DiscoverJSONSources returns the directory's JSON files in filename order.
+func DiscoverJSONSources(dir string) ([]JSONSource, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read sources directory: %w", err)
+	}
+
 	var sources []JSONSource
-
-	if strings.HasPrefix(jsonURL, "http://") || strings.HasPrefix(jsonURL, "https://") {
-		base := filepath.Base(jsonURL)
-		category := strings.TrimSuffix(base, filepath.Ext(base))
-		if category == "" {
-			category = "default"
-		}
-		sources = append(sources, JSONSource{Path: jsonURL, Category: category})
-		return sources
-	}
-
-	// Local path: try directory scan
-	baseDir := filepath.Dir(jsonURL)
-	if baseDir == "" {
-		baseDir = "."
-	}
-
-	entries, err := os.ReadDir(baseDir)
-	if err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
-				continue
-			}
-			category := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+	for _, entry := range entries {
+		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".json" {
 			sources = append(sources, JSONSource{
-				Path:     filepath.Join(baseDir, e.Name()),
-				Category: category,
+				Path:     filepath.Join(dir, entry.Name()),
+				Category: strings.TrimSuffix(entry.Name(), ".json"),
 			})
 		}
 	}
-
-	if len(sources) > 0 {
-		log.Printf("已启用分类模式：共发现 %d 个 JSON 数据源于 %s", len(sources), baseDir)
-		return sources
+	if len(sources) == 0 {
+		return nil, fmt.Errorf("no JSON sources in %q", dir)
 	}
-
-	// Fallback to single source
-	base := filepath.Base(jsonURL)
-	category := strings.TrimSuffix(base, filepath.Ext(base))
-	if category == "" {
-		category = "default"
-	}
-	sources = append(sources, JSONSource{Path: jsonURL, Category: category})
-	return sources
+	return sources, nil
 }
 
-const MaxJSONBodyBytes = 4 * 1024 * 1024
-
-// LoadFriends reads and parses a friends JSON file (local or remote).
-func LoadFriends(source string, client *http.Client) ([][]string, error) {
-	var data []byte
-
-	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
-		req, err := http.NewRequest("GET", source, nil)
-		if err != nil {
-			return nil, fmt.Errorf("创建请求失败: %w", err)
-		}
-		setDefaultHeaders(req)
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("获取友链 JSON 失败: %w", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
-		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, MaxJSONBodyBytes+1))
-		if err != nil {
-			return nil, fmt.Errorf("读取响应体失败: %w", err)
-		}
-		if int64(len(data)) > MaxJSONBodyBytes {
-			return nil, fmt.Errorf("响应体超出 %d 字节上限", MaxJSONBodyBytes)
-		}
-	} else {
-		var err error
-		data, err = os.ReadFile(source)
-		if err != nil {
-			return nil, fmt.Errorf("读取本地 JSON 文件失败: %w", err)
-		}
+// LoadFriends maps the four-string JSON tuples to typed friends.
+func LoadFriends(source JSONSource) ([]Friend, error) {
+	data, err := os.ReadFile(source.Path)
+	if err != nil {
+		return nil, fmt.Errorf("read friend list: %w", err)
 	}
 
-	var fd FriendsData
-	if err := json.Unmarshal(data, &fd); err != nil {
-		return nil, fmt.Errorf("解析 JSON 失败: %w", err)
+	var list struct {
+		Friends [][]*string `json:"friends"`
 	}
-	return fd.Friends, nil
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, fmt.Errorf("decode friend list %q: %w", source.Path, err)
+	}
+	if list.Friends == nil {
+		return nil, fmt.Errorf("friend list %q requires a friends array", source.Path)
+	}
+
+	friends := make([]Friend, 0, len(list.Friends))
+	for i, entry := range list.Friends {
+		if len(entry) != 4 || slices.Contains(entry, nil) {
+			return nil, fmt.Errorf("friend list %q entry %d must contain four strings", source.Path, i+1)
+		}
+		friends = append(friends, Friend{
+			Name:     *entry[0],
+			BlogURL:  *entry[1],
+			Avatar:   *entry[2],
+			FeedURL:  strings.TrimSpace(*entry[3]),
+			Category: source.Category,
+		})
+	}
+	return friends, nil
 }
 
-// FetchIgnoreIDs loads the ignore ID list from a URL or local file.
-func FetchIgnoreIDs(source string, token string, client *http.Client) map[string]struct{} {
-	ids := make(map[string]struct{})
+const maxIgnoreBodyBytes = 4 * 1024 * 1024
+
+// FetchIgnoreIDs loads the ignore list from an HTTP endpoint or a local JSON file.
+func FetchIgnoreIDs(ctx context.Context, source, token string, client *http.Client) (map[string]struct{}, error) {
 	source = strings.TrimSpace(source)
 	if source == "" {
-		return ids
+		return nil, nil
 	}
 
-	var data []byte
+	var body []byte
+	if strings.HasPrefix(source, "https://") || strings.HasPrefix(source, "http://") {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ignore URL")
+		}
+		request.Header.Set("Accept", "application/json")
+		request.Header.Set("User-Agent", "Friend-Circle/1.0")
+		if token = strings.TrimSpace(token); token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
 
-	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
-		req, err := http.NewRequest("GET", source, nil)
+		data, status, err := FetchAPI(ctx, client, request, maxIgnoreBodyBytes)
 		if err != nil {
-			log.Printf("获取忽略列表失败：%s；错误：%v", source, err)
-			return ids
+			return nil, fmt.Errorf("fetch ignore list: %w", err)
 		}
-		setDefaultHeaders(req)
-		token = strings.TrimSpace(token)
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+		if status < 200 || status >= 300 {
+			return nil, fmt.Errorf("ignore export returned HTTP %d", status)
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			log.Printf("获取忽略列表失败：%s；错误：%v", source, err)
-			return ids
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			log.Printf("获取忽略列表失败：%s；HTTP %d", source, resp.StatusCode)
-			return ids
-		}
-		var readErr error
-		data, readErr = io.ReadAll(io.LimitReader(resp.Body, MaxJSONBodyBytes+1))
-		if readErr != nil {
-			log.Printf("读取忽略列表响应体失败：%s；错误：%v", source, readErr)
-			return ids
-		}
-		if int64(len(data)) > MaxJSONBodyBytes {
-			log.Printf("忽略列表响应体超出 %d 字节上限：%s", MaxJSONBodyBytes, source)
-			return ids
-		}
+		body = data
 	} else {
-		var err error
-		data, err = os.ReadFile(source)
+		data, err := os.ReadFile(source)
 		if err != nil {
-			log.Printf("获取忽略列表失败：%s；错误：%v", source, err)
-			return ids
+			return nil, fmt.Errorf("read ignore list: %w", err)
 		}
+		body = data
 	}
 
-	// Try {"status": 200, "data": [...]} format first
-	var wrapper struct {
-		Data []string `json:"data"`
-		IDs  []string `json:"ids"`
+	list, err := decodeIgnoreList(body)
+	if err != nil {
+		return nil, fmt.Errorf("decode ignore list: %w", err)
 	}
-	if err := json.Unmarshal(data, &wrapper); err == nil {
-		list := wrapper.Data
-		if len(list) == 0 {
-			list = wrapper.IDs
+	ids := make(map[string]struct{}, len(list))
+	for _, id := range list {
+		if id = strings.TrimSpace(id); id != "" {
+			ids[id] = struct{}{}
 		}
-		for _, id := range list {
-			id = strings.TrimSpace(id)
-			if id != "" {
-				ids[id] = struct{}{}
-			}
-		}
-		if len(ids) > 0 {
-			return ids
-		}
+	}
+	return ids, nil
+}
+
+func decodeIgnoreList(body []byte) ([]string, error) {
+	var list []string
+	if err := json.Unmarshal(body, &list); err == nil && list != nil {
+		return list, nil
 	}
 
-	// Try plain array format
-	var arr []string
-	if err := json.Unmarshal(data, &arr); err == nil {
-		for _, id := range arr {
-			id = strings.TrimSpace(id)
-			if id != "" {
-				ids[id] = struct{}{}
-			}
-		}
+	var envelope struct {
+		Status *int     `json:"status"`
+		Data   []string `json:"data"`
+		IDs    []string `json:"ids"`
 	}
-
-	return ids
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, err
+	}
+	if envelope.Status != nil && *envelope.Status != http.StatusOK {
+		return nil, fmt.Errorf("ignore export returned status %d", *envelope.Status)
+	}
+	if envelope.Data != nil {
+		return envelope.Data, nil
+	}
+	if envelope.IDs != nil {
+		return envelope.IDs, nil
+	}
+	return nil, fmt.Errorf("expected an array of IDs")
 }

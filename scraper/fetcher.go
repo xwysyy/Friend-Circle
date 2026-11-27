@@ -3,260 +3,213 @@ package scraper
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const (
-	maxRetries    = 3
-	backoffFactor = 0.6
-	requestTimeout   = 50 * time.Second
-	MaxFeedBodyBytes = 8 * 1024 * 1024
+	requestTimeout = 20 * time.Second
+	feedTimeout    = 45 * time.Second
+	maxFeedBytes   = 8 * 1024 * 1024
+	feedAccept     = "application/atom+xml,application/rss+xml,application/xml;q=0.9,text/xml;q=0.8,*/*;q=0.7"
+	feedUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
-var retryStatusCodes = map[int]bool{
-	403: true, 408: true, 425: true, 429: true,
-	500: true, 502: true, 503: true, 504: true,
-}
-
-var defaultHeaders = map[string]string{
-	"User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-	"Accept":          "application/atom+xml,application/rss+xml,application/xml;q=0.9,text/xml;q=0.8,*/*;q=0.7",
-	"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-	"Cache-Control":   "no-cache",
-	"Pragma":          "no-cache",
-}
-
-func setDefaultHeaders(req *http.Request) {
-	for k, v := range defaultHeaders {
-		req.Header.Set(k, v)
-	}
-}
-
-func setAltHeaders(req *http.Request) {
-	for k, v := range defaultHeaders {
-		req.Header.Set(k, v)
-	}
-	req.Header.Set("Accept", "*/*")
-}
-
-// NewHTTPClient creates an http.Client optimized for feed scraping.
+// NewHTTPClient reuses connections across feeds and API requests.
 func NewHTTPClient() *http.Client {
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
-		DialContext: (&net.Dialer{
-			Timeout:   20 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 10,
-		MaxConnsPerHost:     10,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		ForceAttemptHTTP2:   true,
-		DisableCompression:  false,
-	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	transport.MaxIdleConnsPerHost = 10
+	transport.MaxConnsPerHost = 10
 
-	return &http.Client{
-		Transport: transport,
-		Timeout:   requestTimeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("过多重定向（>10）")
-			}
-			return nil
-		},
-	}
+	return &http.Client{Transport: transport, Timeout: requestTimeout}
 }
 
-// FetchResponse contains the result of an HTTP fetch.
-type FetchResponse struct {
-	Body       []byte
-	StatusCode int
-}
-
-// FetchWithRetry fetches a URL with exponential backoff retry logic.
-func FetchWithRetry(ctx context.Context, client *http.Client, url string, useAltHeaders bool) (*FetchResponse, error) {
-	var lastErr error
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(float64(time.Second) * backoffFactor * math.Pow(2, float64(attempt-1)))
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(backoff):
-			}
-		}
-
-		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-		if err != nil {
-			return nil, fmt.Errorf("创建请求失败: %w", err)
-		}
-
-		if useAltHeaders {
-			setAltHeaders(req)
-		} else {
-			setDefaultHeaders(req)
-		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("请求失败: %w", err)
-			continue
-		}
-
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxFeedBodyBytes+1))
-		resp.Body.Close()
-		if readErr != nil {
-			lastErr = fmt.Errorf("读取响应失败: %w", readErr)
-			continue
-		}
-		if int64(len(body)) > MaxFeedBodyBytes {
-			lastErr = fmt.Errorf("响应体超出 %d 字节上限", MaxFeedBodyBytes)
-			continue
-		}
-
-		if resp.StatusCode >= 400 {
-			if retryStatusCodes[resp.StatusCode] && attempt < maxRetries {
-				lastErr = fmt.Errorf("HTTP %d %s", resp.StatusCode, resp.Status)
-				log.Printf("请求 %s 返回 %d，将重试 (%d/%d)", url, resp.StatusCode, attempt+1, maxRetries)
-				continue
-			}
-			return nil, fmt.Errorf("HTTP %d %s", resp.StatusCode, resp.Status)
-		}
-
-		return &FetchResponse{Body: body, StatusCode: resp.StatusCode}, nil
-	}
-
-	return nil, fmt.Errorf("重试 %d 次后仍然失败: %w", maxRetries, lastErr)
-}
-
-// FetchAndProcessAll concurrently fetches and processes all friends in a source.
-func FetchAndProcessAll(
-	client *http.Client,
-	friends [][]string,
-	articleCount int,
-	maxWorkers int,
-	ignoreIDs map[string]struct{},
-	since time.Time,
-) (*Result, [][]string) {
-	totalFriends := len(friends)
-	if maxWorkers <= 0 {
-		maxWorkers = 10
-	}
-	if maxWorkers > totalFriends && totalFriends > 0 {
-		maxWorkers = totalFriends
-	}
-
-	sem := make(chan struct{}, maxWorkers)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-
-	var (
-		activeFriends int
-		errorFriends  int
-		allArticles   []Article
-		errorEntries  [][]string
-	)
-
-	for _, friend := range friends {
-		wg.Add(1)
-		go func(f []string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			result := processFriend(client, f, articleCount, ignoreIDs, since)
-
-			mu.Lock()
-			defer mu.Unlock()
-			if result.Status == "active" {
-				activeFriends++
-				allArticles = append(allArticles, result.Articles...)
-			} else {
-				errorFriends++
-				errorEntries = append(errorEntries, result.Entry)
-			}
-		}(friend)
-	}
-
-	wg.Wait()
-
-	log.Printf("数据处理完成")
-	log.Printf("总共有 %d 位朋友，其中 %d 位博客可访问，%d 位博客无法访问",
-		totalFriends, activeFriends, errorFriends)
-
-	result := &Result{
-		StatisticalData: StatisticalData{
-			FriendsNum:      totalFriends,
-			ActiveNum:       activeFriends,
-			ErrorNum:        errorFriends,
-			ArticleNum:      len(allArticles),
-			LastUpdatedTime: time.Now().Format("2006-01-02 15:04:05"),
-		},
-		ArticleData: allArticles,
-	}
-
-	return result, errorEntries
-}
-
-// processFriend handles a single friend entry.
-func processFriend(
-	client *http.Client,
-	friend []string,
-	count int,
-	ignoreIDs map[string]struct{},
-	since time.Time,
-) FriendResult {
-	// Validate entry
-	if len(friend) < 4 || strings.TrimSpace(friend[3]) == "" {
-		name := "UNKNOWN"
-		if len(friend) > 0 {
-			name = friend[0]
-		}
-		log.Printf("%s 的条目缺少必填的 feed_url（第4项）", name)
-		return FriendResult{
-			Name:   name,
-			Status: "error",
-			Entry:  friend,
-		}
-	}
-
-	name, _, avatar, feedURL := friend[0], friend[1], friend[2], strings.TrimSpace(friend[3])
-	log.Printf("%s 使用自定义 feed：%s", name, feedURL)
-
-	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
-	defer cancel()
-
-	articles, err := ParseFeed(ctx, client, feedURL, name, avatar, count, ignoreIDs, since)
+// FetchWithRetry downloads a feed. The alternate Accept header is used for a
+// single request after a successful download fails to parse.
+func FetchWithRetry(ctx context.Context, client *http.Client, feedURL string, alternateAccept bool) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
 	if err != nil {
-		log.Printf("%s 的 feed 抓取失败：%s: %v", name, feedURL, err)
-		return FriendResult{
-			Name:   name,
-			Status: "error",
-			Entry:  friend,
+		return nil, fmt.Errorf("invalid feed URL")
+	}
+	req.Header.Set("User-Agent", feedUserAgent)
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	req.Header.Set("Accept", feedAccept)
+	retries := 3
+	if alternateAccept {
+		req.Header.Set("Accept", "*/*")
+		retries = 0
+	}
+
+	body, status, err := fetchWithRetry(ctx, client, req, maxFeedBytes, retries, retryFeedStatus)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("HTTP %d", status)
+	}
+	return body, nil
+}
+
+// FetchAPI sends an API request with up to two retries. It returns a body only
+// for a 2xx status. Retried requests with bodies must provide Request.GetBody.
+func FetchAPI(ctx context.Context, client *http.Client, req *http.Request, maxBodyBytes int64) ([]byte, int, error) {
+	return fetchWithRetry(ctx, client, req, maxBodyBytes, 2, func(status int) bool {
+		return status == http.StatusTooManyRequests || (status >= 500 && status <= 599)
+	})
+}
+
+func retryFeedStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func fetchWithRetry(
+	ctx context.Context,
+	client *http.Client,
+	request *http.Request,
+	maxBodyBytes int64,
+	retries int,
+	retryStatus func(int) bool,
+) ([]byte, int, error) {
+	for attempt := 0; ; attempt++ {
+		req := request.Clone(ctx)
+		if attempt > 0 && request.Body != nil && request.Body != http.NoBody {
+			if request.GetBody == nil {
+				return nil, 0, fmt.Errorf("request body cannot be replayed")
+			}
+			body, err := request.GetBody()
+			if err != nil {
+				return nil, 0, fmt.Errorf("reopen request body: %w", err)
+			}
+			req.Body = body
+		}
+
+		body, status, retryAfter, err := fetchOnce(client, req, maxBodyBytes)
+		if ctx.Err() != nil {
+			return nil, status, ctx.Err()
+		}
+		retry := retryStatus(status)
+		if err != nil {
+			retry = isTransientNetworkError(err)
+		}
+		if !retry || attempt >= retries {
+			return body, status, err
+		}
+
+		timer := time.NewTimer(retryDelay(status, retryAfter, attempt))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, status, ctx.Err()
+		case <-timer.C:
 		}
 	}
+}
 
-	for _, a := range articles {
-		log.Printf("%s 发布文章：%s @ %s", name, a.Title, a.Created)
+func fetchOnce(client *http.Client, req *http.Request, maxBodyBytes int64) ([]byte, int, string, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		// The request URL can contain credentials. Keep the underlying cause.
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err
+		}
+		return nil, 0, "", fmt.Errorf("request failed: %w", err)
 	}
+	defer resp.Body.Close()
 
-	return FriendResult{
-		Name:     name,
-		Status:   "active",
-		Articles: articles,
-		Entry:    friend,
+	status := resp.StatusCode
+	if status < 200 || status >= 300 {
+		return nil, status, resp.Header.Get("Retry-After"), nil
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	if err != nil {
+		return nil, status, "", fmt.Errorf("read response: %w", err)
+	}
+	if int64(len(body)) > maxBodyBytes {
+		return nil, status, "", fmt.Errorf("response exceeds %d bytes", maxBodyBytes)
+	}
+	return body, status, "", nil
+}
+
+func isTransientNetworkError(err error) bool {
+	var networkErr net.Error
+	return (errors.As(err, &networkErr) && (networkErr.Timeout() || networkErr.Temporary())) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE)
+}
+
+func retryDelay(status int, retryAfter string, attempt int) time.Duration {
+	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+		if seconds, err := strconv.ParseUint(strings.TrimSpace(retryAfter), 10, 64); err == nil {
+			return time.Duration(min(seconds, 5)) * time.Second
+		}
+	}
+	return (600 * time.Millisecond) << attempt
+}
+
+type feedResult struct {
+	articles []Article
+	err      error
+}
+
+func crawlFeeds(ctx context.Context, client *http.Client, friends []Friend, cfg *Config) []feedResult {
+	results := make([]feedResult, len(friends))
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+
+	for range min(len(friends), cfg.MaxWorkers) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				friend := friends[index]
+				feedCtx, cancel := context.WithTimeout(ctx, feedTimeout)
+				articles, err := parseFeed(feedCtx, client, friend, cfg.SinceTime)
+				cancel()
+
+				results[index] = feedResult{articles: articles, err: err}
+				if err != nil {
+					log.Printf("feed failed name=%q url=%q error=%q", friend.Name, logURL(friend.FeedURL), err.Error())
+				} else if cfg.Verbose {
+					log.Printf("feed processed name=%q url=%q articles=%d", friend.Name, logURL(friend.FeedURL), len(articles))
+				}
+			}
+		}()
+	}
+	for index := range friends {
+		jobs <- index
+	}
+	close(jobs)
+	workers.Wait()
+	return results
+}
+
+func logURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
 }

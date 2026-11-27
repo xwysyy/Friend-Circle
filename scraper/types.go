@@ -1,8 +1,11 @@
 package scraper
 
-import "time"
+import (
+	"regexp"
+	"time"
+)
 
-// Article represents a single blog article in the output JSON.
+// Article is an item in the import payload.
 type Article struct {
 	ID       string `json:"id"`
 	Title    string `json:"title"`
@@ -13,7 +16,7 @@ type Article struct {
 	Category string `json:"category"`
 }
 
-// StatisticalData holds aggregated statistics for the scraping run.
+// StatisticalData summarizes a dataset and its source feeds.
 type StatisticalData struct {
 	FriendsNum      int    `json:"friends_num"`
 	ActiveNum       int    `json:"active_num"`
@@ -22,70 +25,50 @@ type StatisticalData struct {
 	LastUpdatedTime string `json:"last_updated_time"`
 }
 
-// Result is the aggregated crawl output imported into the blog index.
+// Result holds one dataset for import.
 type Result struct {
-	StatisticalData StatisticalData `json:"statistical_data"`
-	ArticleData     []Article       `json:"article_data"`
+	StatisticalData StatisticalData
+	ArticleData     []Article
 }
 
-// FriendEntry represents a single friend: [name, blog_url, avatar, feed_url].
-type FriendEntry struct {
-	Name    string
-	BlogURL string
-	Avatar  string
-	FeedURL string
+// Friend describes a feed and the metadata attached to its articles.
+type Friend struct {
+	Name     string
+	BlogURL  string
+	Avatar   string
+	FeedURL  string
+	Category string
 }
 
-// FriendsData is the JSON structure of config/*.json files.
-type FriendsData struct {
-	Friends [][]string `json:"friends"`
+// Config is the crawler's flat YAML configuration.
+type Config struct {
+	SourcesDir   string        `yaml:"sources_dir"`
+	ArticleCount int           `yaml:"article_count"`
+	MaxWorkers   int           `yaml:"max_workers"`
+	IgnoreURL    string        `yaml:"ignore_url"`
+	LinkRewrites []LinkRewrite `yaml:"link_rewrites"`
+	SinceTime    time.Time     `yaml:"-"`
+	Verbose      bool          `yaml:"-"`
 }
 
-// SpiderSettings mirrors the spider_settings section of conf.yaml.
-type SpiderSettings struct {
-	Enable       bool            `yaml:"enable"`
-	JSONURL      string          `yaml:"json_url"`
-	ArticleCount int             `yaml:"article_count"`
-	MaxWorkers   int             `yaml:"max_workers"`
-	IgnoreURL    string          `yaml:"ignore_url"`
-	Since        string          `yaml:"since"`
-	LinkRewrites []LinkRewrite   `yaml:"link_rewrites"`
-
-	// SinceTime is Since parsed as midnight Asia/Shanghai; zero means no cutoff.
-	SinceTime time.Time `yaml:"-"`
-}
-
-// LinkRewrite defines a link rewriting rule group.
+// LinkRewrite applies rules in order to articles matching Name or Host.
 type LinkRewrite struct {
 	Match MatchRule     `yaml:"match"`
 	Rules []RewriteRule `yaml:"rules"`
 }
 
-// MatchRule specifies which articles a rewrite group applies to.
 type MatchRule struct {
 	Name string `yaml:"name"`
 	Host string `yaml:"host"`
 }
 
-// RewriteRule defines a single prefix or regex rewrite operation.
 type RewriteRule struct {
-	Type    string `yaml:"type"`    // "prefix" or "regex"
-	From    string `yaml:"from"`    // for prefix
-	To      string `yaml:"to"`      // for prefix
-	Pattern string `yaml:"pattern"` // for regex
-	Replace string `yaml:"replace"` // for regex
-	Count   int    `yaml:"count"`   // for regex, default 1
-}
+	Type    string `yaml:"type"`
+	From    string `yaml:"from"`
+	To      string `yaml:"to"`
+	Pattern string `yaml:"pattern"`
+	Replace string `yaml:"replace"`
+	Count   int    `yaml:"count"`
 
-// Config is the top-level YAML configuration.
-type Config struct {
-	SpiderSettings SpiderSettings `yaml:"spider_settings"`
-}
-
-// FriendResult holds the processing result for a single friend.
-type FriendResult struct {
-	Name     string
-	Status   string // "active" or "error"
-	Articles []Article
-	Entry    []string // original entry for error reporting
+	compiled *regexp.Regexp
 }

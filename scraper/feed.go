@@ -1,6 +1,7 @@
 package scraper
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"fmt"
@@ -13,8 +14,15 @@ import (
 	"github.com/mmcdole/gofeed"
 )
 
-// MakeArticleID creates a stable SHA1-based ID for an article.
-// Uses link as primary key; falls back to feed_url|title|published.
+var shanghai = func() *time.Location {
+	location, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		return time.FixedZone("UTC+8", 8*60*60)
+	}
+	return location
+}()
+
+// MakeArticleID hashes the trimmed feed item link before any link rewrite.
 func MakeArticleID(link, title, published, feedURL string) string {
 	base := strings.TrimSpace(link)
 	if base == "" {
@@ -23,137 +31,160 @@ func MakeArticleID(link, title, published, feedURL string) string {
 	return fmt.Sprintf("%x", sha1.Sum([]byte(base)))
 }
 
-// shanghai is the Asia/Shanghai timezone used for time normalization.
-var shanghai *time.Location
-
-func init() {
-	var err error
-	shanghai, err = time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		// Fallback to UTC+8 fixed zone
-		shanghai = time.FixedZone("CST", 8*3600)
-	}
-}
-
-// FormatPublishedTime normalizes a time to Asia/Shanghai timezone with format "2006-01-02 15:04".
-func FormatPublishedTime(t *time.Time) string {
-	if t == nil {
-		return ""
-	}
-	return t.In(shanghai).Format("2006-01-02 15:04")
-}
-
-// ParseFeed fetches and parses an RSS/Atom feed, returning articles.
-func ParseFeed(
-	ctx context.Context,
-	client *http.Client,
-	url string,
-	authorName string,
-	avatar string,
-	count int,
-	ignoreIDs map[string]struct{},
-	since time.Time,
-) ([]Article, error) {
-	// First attempt with standard headers
-	resp, err := FetchWithRetry(ctx, client, url, false)
+func parseFeed(ctx context.Context, client *http.Client, friend Friend, since time.Time) ([]Article, error) {
+	body, err := FetchWithRetry(ctx, client, friend.FeedURL, false)
 	if err != nil {
 		return nil, err
 	}
 
-	fp := gofeed.NewParser()
-	feed, err := fp.ParseString(string(resp.Body))
+	parser := gofeed.NewParser()
+	feed, err := parser.Parse(bytes.NewReader(body))
 	if err != nil {
-		// Retry with alternate headers (mimics Python's alt_headers retry)
-		log.Printf("Feed 初次解析失败，准备重试：%s", url)
-		time.Sleep(600 * time.Millisecond)
-
-		resp2, err2 := FetchWithRetry(ctx, client, url, true)
-		if err2 != nil {
-			return nil, fmt.Errorf("解析失败: %w; 重试也失败: %v", err, err2)
+		body, fetchErr := FetchWithRetry(ctx, client, friend.FeedURL, true)
+		if fetchErr != nil {
+			return nil, fmt.Errorf("parse feed: %v (alternate request: %w)", err, fetchErr)
 		}
-
-		feed, err = fp.ParseString(string(resp2.Body))
+		feed, err = parser.Parse(bytes.NewReader(body))
 		if err != nil {
-			return nil, fmt.Errorf("Feed 解析失败: %w", err)
+			return nil, fmt.Errorf("parse feed: %w", err)
 		}
 	}
 
-	if len(feed.Items) == 0 {
-		log.Printf("Feed 解析成功但无文章条目：%s", url)
-		return nil, nil
+	type datedItem struct {
+		item      *gofeed.Item
+		published time.Time
 	}
-
-	var articles []Article
-	skipped := 0
-	beforeSince := 0
-
+	items := make([]datedItem, 0, len(feed.Items))
 	for _, item := range feed.Items {
-		if len(articles) >= count {
-			break
+		published := item.PublishedParsed
+		if published == nil {
+			published = item.UpdatedParsed
 		}
+		if published != nil && !published.Before(since) {
+			items = append(items, datedItem{item: item, published: *published})
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		return items[i].published.After(items[j].published)
+	})
 
-		publishedAt := item.PublishedParsed
-		if publishedAt == nil {
-			publishedAt = item.UpdatedParsed
-		}
-		if !since.IsZero() && (publishedAt == nil || publishedAt.Before(since)) {
-			beforeSince++
+	seen := make(map[string]struct{}, len(items))
+	articles := make([]Article, 0, len(items))
+	for _, entry := range items {
+		link := strings.TrimSpace(entry.item.Link)
+		created := entry.published.In(shanghai).Format("2006-01-02 15:04")
+		// For linkless entries the fallback hash uses the original feed title.
+		id := MakeArticleID(link, entry.item.Title, created, friend.FeedURL)
+		if _, exists := seen[id]; exists {
 			continue
 		}
-
-		var published string
-		if item.PublishedParsed != nil {
-			published = FormatPublishedTime(item.PublishedParsed)
-		} else if item.UpdatedParsed != nil {
-			published = FormatPublishedTime(item.UpdatedParsed)
-			log.Printf("文章 %s 未包含发布时间，使用更新时间 %s", item.Title, published)
-		} else {
-			published = ""
-			log.Printf("文章 %s 未包含任何时间信息", item.Title)
-		}
-
-		title := item.Title
-		link := item.Link
-		articleID := MakeArticleID(link, title, published, url)
-
-		if _, ignored := ignoreIDs[articleID]; ignored {
-			skipped++
-			continue
-		}
-
+		seen[id] = struct{}{}
 		articles = append(articles, Article{
-			ID:      articleID,
-			Title:   title,
-			Created: published,
-			Link:    link,
-			Author:  authorName,
-			Avatar:  avatar,
+			ID:       id,
+			Title:    strings.Join(strings.Fields(entry.item.Title), " "),
+			Created:  created,
+			Link:     link,
+			Author:   friend.Name,
+			Avatar:   friend.Avatar,
+			Category: friend.Category,
 		})
 	}
-
-	if skipped > 0 {
-		log.Printf("Feed 已跳过 %d 篇被忽略文章：%s", skipped, url)
-	}
-	if beforeSince > 0 {
-		log.Printf("Feed 已跳过 %d 篇早于 %s 或没有时间的文章：%s", beforeSince, since.Format("2006-01-02"), url)
-	}
-
 	return articles, nil
 }
 
-// SortArticlesByTime sorts articles by created time descending.
-// Articles with empty created time get a default value.
-func SortArticlesByTime(result *Result) {
-	for i := range result.ArticleData {
-		if result.ArticleData[i].Created == "" {
-			result.ArticleData[i].Created = "2024-01-01 00:00"
-			log.Printf("文章 %s 无有效时间，设为默认 2024-01-01 00:00", result.ArticleData[i].Title)
+// Collect crawls every feed once and derives both datasets. An ignore export
+// failure returns the all dataset and an error, with no personal dataset.
+func Collect(
+	ctx context.Context,
+	client *http.Client,
+	friends []Friend,
+	cfg *Config,
+	ignoreURL, token string,
+) (all, personal *Result, ignoreErr error) {
+	type ignoreResult struct {
+		ids map[string]struct{}
+		err error
+	}
+	var ignore ignoreResult
+	var exported chan ignoreResult
+	if ignoreURL != "" {
+		exported = make(chan ignoreResult, 1)
+		go func() {
+			ids, err := FetchIgnoreIDs(ctx, ignoreURL, token, client)
+			exported <- ignoreResult{ids: ids, err: err}
+		}()
+	}
+
+	feeds := crawlFeeds(ctx, client, friends, cfg)
+	if exported != nil {
+		ignore = <-exported
+	}
+	all, personal = deriveResults(feeds, cfg, ignore.ids, time.Now())
+	if ignore.err != nil {
+		return all, nil, ignore.err
+	}
+	log.Printf("ignore list loaded ids=%d", len(ignore.ids))
+	return all, personal, nil
+}
+
+func deriveResults(feeds []feedResult, cfg *Config, ignoreIDs map[string]struct{}, updated time.Time) (*Result, *Result) {
+	all := &Result{ArticleData: []Article{}}
+	personal := all
+	if len(ignoreIDs) > 0 {
+		personal = &Result{ArticleData: []Article{}}
+	}
+
+	stats := StatisticalData{
+		FriendsNum:      len(feeds),
+		LastUpdatedTime: updated.In(shanghai).Format("2006-01-02 15:04:05"),
+	}
+	for _, feed := range feeds {
+		if feed.err != nil {
+			stats.ErrorNum++
+			continue
+		}
+		stats.ActiveNum++
+
+		personalCount := 0
+		for index, article := range feed.articles {
+			addAll := index < cfg.ArticleCount
+			needsPersonal := personal != all && personalCount < cfg.ArticleCount
+			if !addAll && !needsPersonal {
+				break
+			}
+			_, ignored := ignoreIDs[article.ID]
+			addPersonal := needsPersonal && !ignored
+			if addAll || addPersonal {
+				rewriteArticleLink(&article, cfg.LinkRewrites, cfg.Verbose)
+			}
+			if addAll {
+				all.ArticleData = append(all.ArticleData, article)
+			}
+			if addPersonal {
+				personal.ArticleData = append(personal.ArticleData, article)
+				personalCount++
+			}
 		}
 	}
 
+	all.StatisticalData = stats
+	all.StatisticalData.ArticleNum = len(all.ArticleData)
+	SortArticlesByTime(all)
+	if personal != all {
+		personal.StatisticalData = stats
+		personal.StatisticalData.ArticleNum = len(personal.ArticleData)
+		SortArticlesByTime(personal)
+	}
+	return all, personal
+}
+
+// SortArticlesByTime orders articles newest first, with ID as the tie-breaker.
+func SortArticlesByTime(result *Result) {
 	sort.SliceStable(result.ArticleData, func(i, j int) bool {
-		ti, _ := time.Parse("2006-01-02 15:04", result.ArticleData[i].Created)
-		tj, _ := time.Parse("2006-01-02 15:04", result.ArticleData[j].Created)
-		return ti.After(tj)
+		a, b := result.ArticleData[i], result.ArticleData[j]
+		if a.Created == b.Created {
+			return a.ID < b.ID
+		}
+		return a.Created > b.Created
 	})
 }

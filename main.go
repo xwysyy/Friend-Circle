@@ -1,147 +1,92 @@
 package main
 
 import (
+	"context"
+	"flag"
+	"fmt"
 	"log"
-	"net/http"
 	"os"
-	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/xwysyy/Friend-Circle/scraper"
 )
 
-const (
-	configPath = "config/conf.yaml"
-	resultsDir = "results"
-)
-
 func main() {
-	// Ensure results directory exists
-	if err := os.MkdirAll(resultsDir, 0o755); err != nil {
-		log.Fatalf("创建 results 目录失败: %v", err)
-	}
+	configPath := flag.String("config", "config/conf.yaml", "path to the crawler configuration")
+	dryRun := flag.Bool("dry-run", false, "crawl and summarize without importing")
+	verbose := flag.Bool("verbose", false, "log feed details and link rewrites")
+	flag.Parse()
 
-	// Setup logging to file
-	logFile, err := os.OpenFile(
-		filepath.Join(resultsDir, "grab.log"),
-		os.O_CREATE|os.O_WRONLY|os.O_TRUNC,
-		0o644,
-	)
-	if err != nil {
-		log.Fatalf("打开日志文件失败: %v", err)
-	}
-	defer logFile.Close()
-	log.SetOutput(logFile)
-	log.SetFlags(log.Ldate | log.Ltime)
-
-	// Load configuration
-	cfg, err := scraper.LoadConfig(configPath)
-	if err != nil {
-		log.Fatalf("加载配置失败: %v", err)
-	}
-
-	if !cfg.SpiderSettings.Enable {
-		log.Println("爬虫未启用，退出")
-		return
-	}
-
-	log.Println("爬虫已启用")
-
-	client := scraper.NewHTTPClient()
-
-	// --- First pass: full index ---
-	result, errorEntries := collectFromConfig(cfg, client, nil)
-
-	if result.StatisticalData.ActiveNum == 0 {
-		log.Fatalf("active_num=0，中止")
-	}
-
-	log.Printf("抓取完成：all，共 %d 篇，错误 %d 条", len(result.ArticleData), len(errorEntries))
-	if err := importResult(client, "all", result); err != nil {
-		log.Fatalf("导入 all 到远端索引失败: %v", err)
-	}
-
-	// --- Second pass: personal (with ignore list) ---
-	ignoreURL := os.Getenv("FRIEND_CIRCLE_IGNORE_URL")
-	if ignoreURL == "" {
-		ignoreURL = cfg.SpiderSettings.IgnoreURL
-	}
-	ignoreToken := os.Getenv("FRIEND_CIRCLE_IMPORT_TOKEN")
-	ignoreIDs := scraper.FetchIgnoreIDs(ignoreURL, ignoreToken, client)
-	personalResult := result
-	personalErrors := errorEntries
-
-	if len(ignoreIDs) > 0 {
-		log.Printf("已加载忽略列表，共 %d 条，将生成 personal 远端索引", len(ignoreIDs))
-		personalResult, personalErrors = collectFromConfig(cfg, client, ignoreIDs)
-		if personalResult.StatisticalData.ActiveNum == 0 {
-			log.Fatalf("personal active_num=0，中止")
-		}
-	} else {
-		log.Println("忽略列表为空（或不可用），personal 远端索引将与 all 相同")
-	}
-	log.Printf("抓取完成：personal，共 %d 篇，错误 %d 条", len(personalResult.ArticleData), len(personalErrors))
-	if err := importResult(client, "personal", personalResult); err != nil {
-		log.Fatalf("导入 personal 到远端索引失败: %v", err)
+	log.SetOutput(os.Stdout)
+	log.SetFlags(log.LstdFlags)
+	if err := run(context.Background(), *configPath, *dryRun, *verbose); err != nil {
+		log.Fatalf("run failed error=%q", err.Error())
 	}
 }
 
-// collectFromConfig orchestrates the scraping across all JSON sources.
-func collectFromConfig(
-	cfg *scraper.Config,
-	client *http.Client,
-	ignoreIDs map[string]struct{},
-) (*scraper.Result, [][]string) {
-	spider := cfg.SpiderSettings
-	sources := scraper.DiscoverJSONSources(spider.JSONURL)
-
-	aggregated := &scraper.Result{
-		ArticleData: []scraper.Article{},
+func run(ctx context.Context, configPath string, dryRun, verbose bool) error {
+	started := time.Now()
+	cfg, err := scraper.LoadConfig(configPath)
+	if err != nil {
+		return err
 	}
-	var allErrors [][]string
+	cfg.Verbose = verbose
 
-	for _, src := range sources {
-		log.Printf("开始处理数据源：%s（分类：%s）", src.Path, src.Category)
+	importURL := strings.TrimSpace(os.Getenv("FRIEND_CIRCLE_IMPORT_URL"))
+	token := strings.TrimSpace(os.Getenv("FRIEND_CIRCLE_IMPORT_TOKEN"))
+	if !dryRun && (importURL == "") != (token == "") {
+		return fmt.Errorf("set FRIEND_CIRCLE_IMPORT_URL and FRIEND_CIRCLE_IMPORT_TOKEN together")
+	}
+	ignoreURL := strings.TrimSpace(os.Getenv("FRIEND_CIRCLE_IGNORE_URL"))
+	if ignoreURL == "" {
+		ignoreURL = cfg.IgnoreURL
+	}
 
-		friends, err := scraper.LoadFriends(src.Path, client)
+	sources, err := scraper.DiscoverJSONSources(cfg.SourcesDir)
+	if err != nil {
+		return err
+	}
+	var friends []scraper.Friend
+	for _, source := range sources {
+		entries, err := scraper.LoadFriends(source)
 		if err != nil {
-			log.Printf("无法获取友链 JSON：%s，错误：%v", src.Path, err)
-			continue
+			return err
 		}
+		friends = append(friends, entries...)
+	}
+	log.Printf("sources loaded sources=%d friends=%d", len(sources), len(friends))
 
-		result, errEntries := scraper.FetchAndProcessAll(
-			client,
-			friends,
-			spider.ArticleCount,
-			spider.MaxWorkers,
-			ignoreIDs,
-			spider.SinceTime,
-		)
+	client := scraper.NewHTTPClient()
+	defer client.CloseIdleConnections()
+	all, personal, ignoreErr := scraper.Collect(ctx, client, friends, cfg, ignoreURL, token)
+	personalCount := "unavailable"
+	if ignoreErr != nil {
+		log.Printf("ignore list failed error=%q", ignoreErr.Error())
+	} else {
+		personalCount = fmt.Sprint(personal.StatisticalData.ArticleNum)
+	}
+	log.Printf("crawl complete active=%d errors=%d all=%d personal=%s elapsed=%s",
+		all.StatisticalData.ActiveNum, all.StatisticalData.ErrorNum, all.StatisticalData.ArticleNum,
+		personalCount, time.Since(started).Round(time.Millisecond))
 
-		// Inject category
-		for i := range result.ArticleData {
-			result.ArticleData[i].Category = src.Category
-		}
-
-		// Aggregate statistics
-		aggregated.StatisticalData.FriendsNum += result.StatisticalData.FriendsNum
-		aggregated.StatisticalData.ActiveNum += result.StatisticalData.ActiveNum
-		aggregated.StatisticalData.ErrorNum += result.StatisticalData.ErrorNum
-		aggregated.StatisticalData.ArticleNum += result.StatisticalData.ArticleNum
-		aggregated.ArticleData = append(aggregated.ArticleData, result.ArticleData...)
-		allErrors = append(allErrors, errEntries...)
+	if all.StatisticalData.ActiveNum == 0 {
+		return fmt.Errorf("no feeds succeeded")
+	}
+	if dryRun {
+		log.Print("import skipped reason=dry-run")
+		return nil
+	}
+	if importURL == "" {
+		log.Print("import skipped reason=unconfigured")
+		return nil
 	}
 
-	// Update timestamp
-	aggregated.StatisticalData.LastUpdatedTime = time.Now().Format("2006-01-02 15:04:05")
-
-	// Apply link rewrites
-	if len(spider.LinkRewrites) > 0 {
-		scraper.RewriteArticleLinks(aggregated.ArticleData, spider.LinkRewrites)
+	if err := importResult(ctx, client, importURL, token, "all", all); err != nil {
+		return err
 	}
-
-	// Sort by time
-	scraper.SortArticlesByTime(aggregated)
-
-	return aggregated, allErrors
+	if ignoreErr != nil {
+		return fmt.Errorf("personal import skipped because the ignore export failed")
+	}
+	return importResult(ctx, client, importURL, token, "personal", personal)
 }

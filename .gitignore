@@ -1,13 +1,1 @@
-.vscode/
-**/__pycache__/
-.pytest_cache
-results/grab.log*
-results/*.json
-
-# Go
-Friend-Circle
-
-# Node tooling artifacts inside agentic-rss/* templates
-agentic-rss/**/node_modules/
-agentic-rss/**/dist/
-agentic-rss/**/package-lock.json
+/Friend-Circle

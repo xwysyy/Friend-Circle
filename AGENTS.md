@@ -1,58 +1,22 @@
 # Repository Guidelines
 
-## Project Structure & Module Organization
-- `main.go`: Go entry point.
-- `scraper/`: Go scraping package
-  - `types.go`: Shared data types (Article, Result, Config, etc.).
-  - `config.go`: YAML/JSON config loading + ignore list fetching.
-  - `fetcher.go`: HTTP client (HTTP/2, retry, connection pooling) + concurrent processing.
-  - `feed.go`: RSS/Atom feed parsing via `gofeed` + time normalization.
-  - `rewriter.go`: Link rewriting (prefix + regex).
-- `config/`: Config and friend list
-  - `conf.yaml`: Spider settings (`enable`, `json_url`, `article_count`, `max_workers`, optional `ignore_url`, optional `since`, optional `link_rewrites`).
-  - `*.json`: Friend lists (each file = a category; merged when `json_url` points at a local path).
-- `results/`: Runtime logs
-  - `grab.log`: run log (gitignored).
-  - Generated JSON result files are no longer committed; scheduled runs import
-    scraped data directly into the blog API.
-- `agentic-rss/`: RSS adapter templates for sites without a reliable RSS feed
-  - `prompts/adapter-author.md`: instructions for generating a site adapter.
-  - `runtime-worker/`: Cloudflare Worker template.
-  - `runtime-nodejs/`: Node.js + Docker template.
-  - Both runtimes expose the same `FeedAdapter` shape: `build(ctx) -> RSS XML string`.
+## Structure
 
-## Build and Development Commands
-- Build: `go build .`
-- One-off fetch: `go run .` (respects `config/conf.yaml`).
-- Worker adapter dev: `cd agentic-rss/runtime-worker && npm run dev`
-- Worker adapter typecheck: `cd agentic-rss/runtime-worker && npm run typecheck`
-- Node adapter dev: `cd agentic-rss/runtime-nodejs && npm run dev`
-- Node adapter typecheck: `cd agentic-rss/runtime-nodejs && npm run typecheck`
-- Node adapter Docker run: `cd agentic-rss/runtime-nodejs && docker compose up -d --build`
+- `main.go` loads configuration, runs the crawl, and coordinates imports.
+- `importer.go` posts datasets to the remote import API.
+- `scraper/` loads sources and ignore IDs, fetches and parses feeds, rewrites links, and derives the datasets.
+- `config/conf.yaml` controls the crawl. Each `config/*.json` file defines one category of `[name, blog_url, avatar, feed_url]` entries.
+- `.github/workflows/friend_circle.yml` tests and runs the crawler in GitHub Actions.
 
-## Coding Style & Naming Conventions
-- Go: Follow standard Go conventions; use `gofmt`; exported names PascalCase, unexported camelCase.
-- Use `log` package (writes to `results/grab.log`) for logging.
-- Agentic RSS: edit `src/adapter.ts` for site-specific logic. Keep shared runtime files (`src/types.ts`, `src/lib/*`, `src/index.ts`, `src/server.ts`) stable unless updating the template itself.
-- TypeScript import paths differ by runtime: Worker imports omit `.js`; Node.js uses NodeNext-style `.js` suffixes.
+## Development
 
-## Testing Guidelines
-- Tests have been removed from this repository.
-- For Go changes, at minimum run `go build .`.
-- For Agentic RSS template changes, run the matching `npm run typecheck`.
+- Run `go test ./...` and `go build .` for Go changes.
+- Run `go run . -dry-run` to check live feeds without sending imports. Use `-config` to select a YAML file and `-verbose` for feed and rewrite details.
+- Format Go changes with `gofmt`. Use `httptest` for HTTP tests and write runtime logs to standard output.
 
-## Commit & Pull Request Guidelines
-- Conventional Commits:
-  - Format: `type(scope)!: subject`
-  - Types: `build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test`
-- PRs include: clear description, linked issues, config changes, sample commands/endpoints, and screenshots/log snippets when relevant.
+## Data contracts
 
-## Security & Configuration Tips
-- Keep secrets out of `config/conf.yaml`; use reachable `json_url` and realistic `article_count`.
-- Respect timeouts; reuse `http.Client` (connection pooling via Transport).
-- `results/` JSON outputs are ignored. CI publishes data by calling the blog
-  import API, not by committing generated artifacts.
-- Ignore export requests use the same Bearer token as imports
-  (`FRIEND_CIRCLE_IMPORT_TOKEN`); do not put tokens in `ignore_url`.
-- Do not commit `agentic-rss/**/node_modules/`, `agentic-rss/**/dist/`, or runtime-local lockfiles. They are local tooling artifacts.
-- Adapter secrets should come from Worker secrets or Node.js environment variables, not source files.
+- `MakeArticleID` hashes the trimmed feed item link before any rewrite. For an empty link, it hashes the trimmed `feed_url|title|published` string. Preserve these inputs so stored ignore IDs continue to match.
+- Both datasets come from the same crawl. The `personal` limit applies after ignore filtering so older eligible articles can fill the feed's quota.
+- Preserve the import payload keys `mode`, `stats`, and `articles`, plus their documented nested fields. Format article timestamps as `YYYY-MM-DD HH:MM` and the crawl timestamp as `YYYY-MM-DD HH:MM:SS`, in Asia/Shanghai.
+- Read remote endpoints and credentials from `FRIEND_CIRCLE_IMPORT_URL`, `FRIEND_CIRCLE_IMPORT_TOKEN`, and `FRIEND_CIRCLE_IGNORE_URL`. The ignore URL falls back to `ignore_url` in YAML. Keep credentials out of source files.
