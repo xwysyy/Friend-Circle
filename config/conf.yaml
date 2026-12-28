@@ -1,7 +1,7 @@
-sources_dir: "config"
+friends_url: "https://blog.xwysyy.com/api/friend-circle/friends"
 article_count: 20
-max_workers: 12
-since: "2026-09-24"
+max_workers: 16
+since: "2026-12-28"
 ignore_url: "https://blog.xwysyy.com/api/friend-circle/ignore/export"
 link_rewrites:
   - match:

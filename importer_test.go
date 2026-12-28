@@ -26,13 +26,12 @@ func TestImportResultPayload(t *testing.T) {
 		},
 		ArticleData: []scraper.Article{
 			{
-				ID:       "0123456789abcdef0123456789abcdef01234567",
-				Title:    "Example article",
-				Created:  "2026-11-27 08:10",
-				Link:     "https://example.com/article",
-				Author:   "Example",
-				Avatar:   "https://example.com/avatar.png",
-				Category: "ai",
+				ID:      "0123456789abcdef0123456789abcdef01234567",
+				Title:   "Example article",
+				Created: "2026-11-27 08:10",
+				Link:    "https://example.com/article",
+				Author:  "Example",
+				Avatar:  "https://example.com/avatar.png",
 			},
 		},
 	}
@@ -52,8 +51,7 @@ func TestImportResultPayload(t *testing.T) {
 			"created": "2026-11-27 08:10",
 			"link": "https://example.com/article",
 			"author": "Example",
-			"avatar": "https://example.com/avatar.png",
-			"category": "ai"
+			"avatar": "https://example.com/avatar.png"
 		}]
 	}`), &want); err != nil {
 		t.Fatal(err)

@@ -90,9 +90,9 @@ link_rewrites:
 	defer server.Close()
 
 	friends := []Friend{
-		{Name: "Example", FeedURL: server.URL + "/feed", Avatar: "https://example.test/avatar.png", Category: "ai"},
-		{Name: "Other", FeedURL: server.URL + "/other", Category: "lang"},
-		{Name: "Failed", FeedURL: server.URL + "/failed", Category: "friend"},
+		{Name: "Example", FeedURL: server.URL + "/feed", Avatar: "https://example.test/avatar.png"},
+		{Name: "Other", FeedURL: server.URL + "/other"},
+		{Name: "Failed", FeedURL: server.URL + "/failed"},
 	}
 	started := time.Now().Truncate(time.Second)
 	all, personal, err := Collect(ctx, server.Client(), friends, cfg, server.URL+"/ignore", "")
@@ -132,18 +132,17 @@ link_rewrites:
 		t.Fatalf("personal links = %v, want %v", got, wantPersonal)
 	}
 	wantArticle := Article{
-		ID:       "5472a5921a51c08121d69d60b11fe33e5a928acd",
-		Title:    "Top article with gaps",
-		Created:  "2026-09-26 16:12",
-		Link:     "https://example.test/posts/raw",
-		Author:   "Example",
-		Avatar:   "https://example.test/avatar.png",
-		Category: "ai",
+		ID:      "5472a5921a51c08121d69d60b11fe33e5a928acd",
+		Title:   "Top article with gaps",
+		Created: "2026-09-26 16:12",
+		Link:    "https://example.test/posts/raw",
+		Author:  "Example",
+		Avatar:  "https://example.test/avatar.png",
 	}
 	if got := personal.ArticleData[0]; got != wantArticle {
 		t.Errorf("first personal article = %+v, want %+v", got, wantArticle)
 	}
-	if got := personal.ArticleData[2]; got.Created != "2026-09-24 00:00" || got.Category != "lang" {
+	if got := personal.ArticleData[2]; got.Created != "2026-09-24 00:00" {
 		t.Errorf("cutoff article = %+v", got)
 	}
 }

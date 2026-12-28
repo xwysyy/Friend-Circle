@@ -7,13 +7,12 @@ import (
 
 // Article is an item in the import payload.
 type Article struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	Created  string `json:"created"`
-	Link     string `json:"link"`
-	Author   string `json:"author"`
-	Avatar   string `json:"avatar"`
-	Category string `json:"category"`
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Created string `json:"created"`
+	Link    string `json:"link"`
+	Author  string `json:"author"`
+	Avatar  string `json:"avatar"`
 }
 
 // StatisticalData summarizes a dataset and its source feeds.
@@ -33,16 +32,15 @@ type Result struct {
 
 // Friend describes a feed and the metadata attached to its articles.
 type Friend struct {
-	Name     string
-	BlogURL  string
-	Avatar   string
-	FeedURL  string
-	Category string
+	Name    string `json:"name"`
+	BlogURL string `json:"blog_url"`
+	Avatar  string `json:"avatar"`
+	FeedURL string `json:"feed_url"`
 }
 
 // Config is the crawler's flat YAML configuration.
 type Config struct {
-	SourcesDir   string        `yaml:"sources_dir"`
+	FriendsURL   string        `yaml:"friends_url"`
 	ArticleCount int           `yaml:"article_count"`
 	MaxWorkers   int           `yaml:"max_workers"`
 	IgnoreURL    string        `yaml:"ignore_url"`

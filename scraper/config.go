@@ -7,9 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -29,9 +27,8 @@ func LoadConfig(path string) (*Config, error) {
 		Since  string `yaml:"since"`
 	}{
 		Config: Config{
-			SourcesDir:   "config",
 			ArticleCount: 20,
-			MaxWorkers:   12,
+			MaxWorkers:   16,
 		},
 	}
 	decoder := yaml.NewDecoder(file)
@@ -41,10 +38,7 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	cfg := &input.Config
-	cfg.SourcesDir = strings.TrimSpace(cfg.SourcesDir)
-	if cfg.SourcesDir == "" {
-		return nil, fmt.Errorf("sources_dir must not be empty")
-	}
+	cfg.FriendsURL = strings.TrimSpace(cfg.FriendsURL)
 	if cfg.ArticleCount < 1 || cfg.MaxWorkers < 1 {
 		return nil, fmt.Errorf("article_count and max_workers must be positive")
 	}
@@ -89,68 +83,97 @@ func LoadConfig(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// JSONSource associates a friend list with its filename-derived category.
-type JSONSource struct {
-	Path     string
-	Category string
+const maxConfigBodyBytes = 4 * 1024 * 1024
+
+func readSourceBytes(ctx context.Context, source, token, label string, client *http.Client) ([]byte, error) {
+	if strings.HasPrefix(source, "https://") || strings.HasPrefix(source, "http://") {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s URL", label)
+		}
+		request.Header.Set("Accept", "application/json")
+		request.Header.Set("User-Agent", "Friend-Circle/1.0")
+		if token = strings.TrimSpace(token); token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
+
+		data, status, err := FetchAPI(ctx, client, request, maxConfigBodyBytes)
+		if err != nil {
+			return nil, fmt.Errorf("fetch %s: %w", label, err)
+		}
+		if status < 200 || status >= 300 {
+			return nil, fmt.Errorf("%s export returned HTTP %d", label, status)
+		}
+		return data, nil
+	}
+
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", label, err)
+	}
+	return data, nil
 }
 
-// DiscoverJSONSources returns the directory's JSON files in filename order.
-func DiscoverJSONSources(dir string) ([]JSONSource, error) {
-	entries, err := os.ReadDir(dir)
+// FetchFriends loads the flat friend list from an HTTP endpoint or a local JSON file.
+func FetchFriends(ctx context.Context, source, token string, client *http.Client) ([]Friend, error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return nil, fmt.Errorf("friends source must not be empty")
+	}
+
+	body, err := readSourceBytes(ctx, source, token, "friends list", client)
 	if err != nil {
-		return nil, fmt.Errorf("read sources directory: %w", err)
+		return nil, err
 	}
-
-	var sources []JSONSource
-	for _, entry := range entries {
-		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".json" {
-			sources = append(sources, JSONSource{
-				Path:     filepath.Join(dir, entry.Name()),
-				Category: strings.TrimSuffix(entry.Name(), ".json"),
-			})
-		}
-	}
-	if len(sources) == 0 {
-		return nil, fmt.Errorf("no JSON sources in %q", dir)
-	}
-	return sources, nil
-}
-
-// LoadFriends maps the four-string JSON tuples to typed friends.
-func LoadFriends(source JSONSource) ([]Friend, error) {
-	data, err := os.ReadFile(source.Path)
+	rawFriends, err := decodeFriendList(body)
 	if err != nil {
-		return nil, fmt.Errorf("read friend list: %w", err)
+		return nil, fmt.Errorf("decode friends list: %w", err)
 	}
 
-	var list struct {
-		Friends [][]*string `json:"friends"`
-	}
-	if err := json.Unmarshal(data, &list); err != nil {
-		return nil, fmt.Errorf("decode friend list %q: %w", source.Path, err)
-	}
-	if list.Friends == nil {
-		return nil, fmt.Errorf("friend list %q requires a friends array", source.Path)
-	}
-
-	friends := make([]Friend, 0, len(list.Friends))
-	for i, entry := range list.Friends {
-		if len(entry) != 4 || slices.Contains(entry, nil) {
-			return nil, fmt.Errorf("friend list %q entry %d must contain four strings", source.Path, i+1)
+	friends := make([]Friend, 0, len(rawFriends))
+	for i, item := range rawFriends {
+		friend := Friend{
+			Name:    strings.TrimSpace(item.Name),
+			BlogURL: strings.TrimSpace(item.BlogURL),
+			Avatar:  strings.TrimSpace(item.Avatar),
+			FeedURL: strings.TrimSpace(item.FeedURL),
 		}
-		friends = append(friends, Friend{
-			Name:     *entry[0],
-			BlogURL:  *entry[1],
-			Avatar:   *entry[2],
-			FeedURL:  strings.TrimSpace(*entry[3]),
-			Category: source.Category,
-		})
+		if friend.Name == "" || friend.FeedURL == "" {
+			return nil, fmt.Errorf("friends list entry %d requires name and feed_url", i+1)
+		}
+		friends = append(friends, friend)
+	}
+	if len(friends) == 0 {
+		return nil, fmt.Errorf("friends list is empty")
 	}
 	return friends, nil
 }
 
-const maxIgnoreBodyBytes = 4 * 1024 * 1024
+func decodeFriendList(body []byte) ([]Friend, error) {
+	var list []Friend
+	if err := json.Unmarshal(body, &list); err == nil && list != nil {
+		return list, nil
+	}
+
+	var envelope struct {
+		Status  *int     `json:"status"`
+		Data    []Friend `json:"data"`
+		Friends []Friend `json:"friends"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, err
+	}
+	if envelope.Status != nil && *envelope.Status != http.StatusOK {
+		return nil, fmt.Errorf("friends export returned status %d", *envelope.Status)
+	}
+	if envelope.Data != nil {
+		return envelope.Data, nil
+	}
+	if envelope.Friends != nil {
+		return envelope.Friends, nil
+	}
+	return nil, fmt.Errorf("expected an array of friends")
+}
 
 // FetchIgnoreIDs loads the ignore list from an HTTP endpoint or a local JSON file.
 func FetchIgnoreIDs(ctx context.Context, source, token string, client *http.Client) (map[string]struct{}, error) {
@@ -159,32 +182,9 @@ func FetchIgnoreIDs(ctx context.Context, source, token string, client *http.Clie
 		return nil, nil
 	}
 
-	var body []byte
-	if strings.HasPrefix(source, "https://") || strings.HasPrefix(source, "http://") {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
-		if err != nil {
-			return nil, fmt.Errorf("invalid ignore URL")
-		}
-		request.Header.Set("Accept", "application/json")
-		request.Header.Set("User-Agent", "Friend-Circle/1.0")
-		if token = strings.TrimSpace(token); token != "" {
-			request.Header.Set("Authorization", "Bearer "+token)
-		}
-
-		data, status, err := FetchAPI(ctx, client, request, maxIgnoreBodyBytes)
-		if err != nil {
-			return nil, fmt.Errorf("fetch ignore list: %w", err)
-		}
-		if status < 200 || status >= 300 {
-			return nil, fmt.Errorf("ignore export returned HTTP %d", status)
-		}
-		body = data
-	} else {
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return nil, fmt.Errorf("read ignore list: %w", err)
-		}
-		body = data
+	body, err := readSourceBytes(ctx, source, token, "ignore list", client)
+	if err != nil {
+		return nil, err
 	}
 
 	list, err := decodeIgnoreList(body)

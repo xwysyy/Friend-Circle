@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xwysyy/Friend-Circle/scraper"
@@ -14,18 +16,19 @@ import (
 
 func main() {
 	configPath := flag.String("config", "config/conf.yaml", "path to the crawler configuration")
+	friendsPath := flag.String("friends", "", "override friends export URL or local JSON file")
 	dryRun := flag.Bool("dry-run", false, "crawl and summarize without importing")
 	verbose := flag.Bool("verbose", false, "log feed details and link rewrites")
 	flag.Parse()
 
 	log.SetOutput(os.Stdout)
 	log.SetFlags(log.LstdFlags)
-	if err := run(context.Background(), *configPath, *dryRun, *verbose); err != nil {
+	if err := run(context.Background(), *configPath, *friendsPath, *dryRun, *verbose); err != nil {
 		log.Fatalf("run failed error=%q", err.Error())
 	}
 }
 
-func run(ctx context.Context, configPath string, dryRun, verbose bool) error {
+func run(ctx context.Context, configPath, friendsFlag string, dryRun, verbose bool) error {
 	started := time.Now()
 	cfg, err := scraper.LoadConfig(configPath)
 	if err != nil {
@@ -38,27 +41,27 @@ func run(ctx context.Context, configPath string, dryRun, verbose bool) error {
 	if !dryRun && (importURL == "") != (token == "") {
 		return fmt.Errorf("set FRIEND_CIRCLE_IMPORT_URL and FRIEND_CIRCLE_IMPORT_TOKEN together")
 	}
+	friendsURL := strings.TrimSpace(friendsFlag)
+	if friendsURL == "" {
+		friendsURL = strings.TrimSpace(os.Getenv("FRIEND_CIRCLE_FRIENDS_URL"))
+	}
+	if friendsURL == "" {
+		friendsURL = cfg.FriendsURL
+	}
 	ignoreURL := strings.TrimSpace(os.Getenv("FRIEND_CIRCLE_IGNORE_URL"))
 	if ignoreURL == "" {
 		ignoreURL = cfg.IgnoreURL
 	}
 
-	sources, err := scraper.DiscoverJSONSources(cfg.SourcesDir)
+	client := scraper.NewHTTPClient()
+	defer client.CloseIdleConnections()
+
+	friends, err := scraper.FetchFriends(ctx, friendsURL, token, client)
 	if err != nil {
 		return err
 	}
-	var friends []scraper.Friend
-	for _, source := range sources {
-		entries, err := scraper.LoadFriends(source)
-		if err != nil {
-			return err
-		}
-		friends = append(friends, entries...)
-	}
-	log.Printf("sources loaded sources=%d friends=%d", len(sources), len(friends))
+	log.Printf("friends loaded friends=%d", len(friends))
 
-	client := scraper.NewHTTPClient()
-	defer client.CloseIdleConnections()
 	all, personal, ignoreErr := scraper.Collect(ctx, client, friends, cfg, ignoreURL, token)
 	personalCount := "unavailable"
 	if ignoreErr != nil {
@@ -82,11 +85,26 @@ func run(ctx context.Context, configPath string, dryRun, verbose bool) error {
 		return nil
 	}
 
-	if err := importResult(ctx, client, importURL, token, "all", all); err != nil {
-		return err
-	}
 	if ignoreErr != nil {
+		if err := importResult(ctx, client, importURL, token, "all", all); err != nil {
+			return err
+		}
 		return fmt.Errorf("personal import skipped because the ignore export failed")
 	}
-	return importResult(ctx, client, importURL, token, "personal", personal)
+
+	var (
+		allErr, personalErr error
+		wg                  sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		allErr = importResult(ctx, client, importURL, token, "all", all)
+	}()
+	go func() {
+		defer wg.Done()
+		personalErr = importResult(ctx, client, importURL, token, "personal", personal)
+	}()
+	wg.Wait()
+	return errors.Join(allErr, personalErr)
 }

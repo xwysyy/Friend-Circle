@@ -29,8 +29,8 @@ const (
 func NewHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	transport.MaxIdleConnsPerHost = 10
-	transport.MaxConnsPerHost = 10
+	transport.MaxIdleConnsPerHost = 16
+	transport.MaxConnsPerHost = 16
 
 	return &http.Client{Transport: transport, Timeout: requestTimeout}
 }
@@ -136,6 +136,7 @@ func fetchOnce(client *http.Client, req *http.Request, maxBodyBytes int64) ([]by
 
 	status := resp.StatusCode
 	if status < 200 || status >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, status, resp.Header.Get("Retry-After"), nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))

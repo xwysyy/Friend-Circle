@@ -80,13 +80,12 @@ func parseFeed(ctx context.Context, client *http.Client, friend Friend, since ti
 		}
 		seen[id] = struct{}{}
 		articles = append(articles, Article{
-			ID:       id,
-			Title:    strings.Join(strings.Fields(entry.item.Title), " "),
-			Created:  created,
-			Link:     link,
-			Author:   friend.Name,
-			Avatar:   friend.Avatar,
-			Category: friend.Category,
+			ID:      id,
+			Title:   strings.Join(strings.Fields(entry.item.Title), " "),
+			Created: created,
+			Link:    link,
+			Author:  friend.Name,
+			Avatar:  friend.Avatar,
 		})
 	}
 	return articles, nil
